@@ -1,8 +1,11 @@
 ﻿import { parsePrediction, type Prediction } from "./predictions.ts";
+import { parseSteps } from "./steps.ts";
 
 // Minimal Web Bluetooth types used here; the DOM library does not include them.
 export interface BluetoothCharacteristic extends EventTarget {
   value?: DataView;
+  properties?: { read: boolean };
+  readValue?(): Promise<DataView>;
   startNotifications(): Promise<BluetoothCharacteristic>;
   stopNotifications(): Promise<BluetoothCharacteristic>;
 }
@@ -55,12 +58,25 @@ export async function subscribePredictions(
   serviceUuid: string,
   characteristicUuid: string,
   onPrediction: (prediction: Prediction) => void,
+  onSteps?: (total: number) => void,
 ): Promise<() => void> {
   if (!serviceUuid || !characteristicUuid)
     throw new Error("Set both VITE_BLE_SERVICE_UUID and VITE_BLE_CHARACTERISTIC_UUID to receive predictions.");
   if (!device.gatt?.connected) throw new Error("Bluetooth device is not connected.");
   const service = await device.gatt.getPrimaryService(serviceUuid);
   const characteristic = await service.getCharacteristic(characteristicUuid);
+  // Secured firmware makes the characteristic readable, but only over an encrypted
+  // link, so reading it first makes the system pair. Older firmware is open and
+  // has nothing to read. Do this before adding the listener: a read fires it too.
+  if (characteristic.properties?.read) {
+    try {
+      await characteristic.readValue?.();
+    } catch {
+      throw new Error(
+        "Could not open a secure connection. Accept the pairing request and connect again. If none appears, remove “Spokiy” from the system Bluetooth settings, pair it there, and retry.",
+      );
+    }
+  }
   const decoder = new TextDecoder();
   let pending = "";
   const listener = () => {
@@ -72,6 +88,8 @@ export async function subscribePredictions(
     for (const line of lines) {
       const prediction = parsePrediction(line);
       if (prediction) onPrediction(prediction);
+      const steps = parseSteps(line);
+      if (steps !== null) onSteps?.(steps);
     }
   };
   characteristic.addEventListener("characteristicvaluechanged", listener);

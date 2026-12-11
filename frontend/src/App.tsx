@@ -1,10 +1,12 @@
 import { type Prediction } from "./predictions";
+import { createStepUploader } from "./steps";
 import { ActivityHistory } from "./ActivityHistory";
 import { pairDevice, subscribePredictions, type Bluetooth, type BluetoothDevice } from "./bluetooth";
 import { FormEvent, ReactNode, useEffect, useState, useCallback, useRef } from "react";
 import {
   api,
   ApiError,
+  uploadMeasurements,
   type User,
   type Profile,
   type Device,
@@ -96,6 +98,7 @@ function App() {
   const [history, setHistory] = useState<ActivityDay[]>([]);
   const [loadingData, setLoadingData] = useState(false);
   const [dataReady, setDataReady] = useState(false);
+  const [refreshCount, setRefreshCount] = useState(0);
   const [page, setPage] = useState<"dashboard" | "profile">("dashboard");
   const [showPassword, setShowPassword] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
@@ -160,6 +163,17 @@ function App() {
     };
   }, [handleError]);
 
+  // Show uploaded steps at once; the next refresh replaces them with server totals.
+  const addSteps = useCallback((added: number) => {
+    const today = new Date().toISOString().slice(0, 10);
+    setSummary((current) => current && { ...current, steps: current.steps + added, samples: current.samples + 1 });
+    setHistory((current) =>
+      current.some((day) => day.date === today)
+        ? current.map((day) => (day.date === today ? { ...day, steps: day.steps + added } : day))
+        : [...current, { date: today, steps: added, averageHeartRate: null }],
+    );
+  }, []);
+
   const refresh = useCallback(
     async (signal?: AbortSignal) => {
       setLoadingData(true);
@@ -185,6 +199,7 @@ function App() {
         setSummary(total);
         setHistory(h.days);
         setDataReady(true);
+        setRefreshCount((count) => count + 1);
       } catch (cause) {
         if (!signal?.aborted) handleError(cause);
       } finally {
@@ -604,9 +619,9 @@ function App() {
                   {!bleSubscribed && <p className="mt-1">Disconnected. Showing the last reading.</p>}
                 </> : <p>{bleSubscribed ? "Waiting for a prediction from the tracker." : "Connect your tracker with Bluetooth to see live predictions."}</p>}
               </div>
-              <p className="mt-2 text-xs text-[#748078]">Predictions do not update step counts.</p>
+              <p className="mt-2 text-xs text-[#748078]">Steps are counted separately by the tracker's pedometer.</p>
             </section>
-            <ActivityHistory key={user.id} live={bleSubscribed} refreshKey={summary} />
+            <ActivityHistory key={user.id} live={bleSubscribed} refreshKey={refreshCount} />
             <section className="mb-6 rounded-2xl border border-[#e3e8e4] bg-white p-6">
               <h2 className="font-bold">Share activity with an administrator</h2>
               <p className="mt-2 text-sm text-[#748078]">Only administrators you add can see your latest activity. You can revoke access at any time.</p>
@@ -883,7 +898,7 @@ function App() {
                         },
                         { once: true },
                       );
-                      await api("/devices", "POST", {
+                      const { device: registered } = await api<{ device: Device }>("/devices", "POST", {
                         identifier: device.id,
                         name: device.name || "STM32 tracker",
                       });
@@ -895,6 +910,12 @@ function App() {
                         throw new Error("Device disconnected while connecting. Please try again.");
                       const serviceUuid = import.meta.env.VITE_BLE_SERVICE_UUID?.trim() || "0000aabb-cc7a-482a-984a-7f2ed5b3e58f";
                       const characteristicUuid = import.meta.env.VITE_BLE_CHARACTERISTIC_UUID?.trim() || "00003344-8e22-4541-9d4c-21edae82ed19";
+                      const stepUploader = createStepUploader({
+                        upload: (batch) => uploadMeasurements(registered.id, batch),
+                        canRetry: (cause) => !(cause instanceof ApiError && [400, 404].includes(cause.status)),
+                        onSaved: addSteps,
+                        onError: () => setMonitorError("Could not save your steps. Check the backend connection."),
+                      });
                       if (serviceUuid && characteristicUuid) {
                         const unsubscribe = await subscribePredictions(device, serviceUuid, characteristicUuid, (value) => {
                           if (pairAttempt.current === attempt) {
@@ -905,6 +926,8 @@ function App() {
                               }).catch(() => { setMonitorError("Could not share the latest activity. Check the backend connection."); });
                             }
                           }
+                        }, (total) => {
+                          if (pairAttempt.current === attempt && user?.role === "user") void stepUploader(total);
                         });
                         if (attempt !== pairAttempt.current || !device.gatt?.connected) {
                           unsubscribe();

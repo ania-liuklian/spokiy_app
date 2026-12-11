@@ -31,6 +31,33 @@ test("subscribes to the configured characteristic and decodes notification bytes
   assert.equal(starts, 1); assert.equal(stops, 1);
 });
 
+function fakeDevice(properties, calls, readValue = async () => {}) {
+  const characteristic = new EventTarget();
+  characteristic.properties = properties;
+  characteristic.readValue = async () => { calls.push("read"); return readValue(); };
+  characteristic.startNotifications = async () => { calls.push("notify"); };
+  return { gatt: { connected: true, getPrimaryService: async () => ({ getCharacteristic: async () => characteristic }) } };
+}
+
+test("pairs with secured firmware before subscribing", async () => {
+  const calls = [];
+  await subscribePredictions(fakeDevice({ read: true }, calls), "svc", "char", () => {});
+  assert.deepEqual(calls, ["read", "notify"]);
+});
+
+test("does not subscribe when pairing fails", async () => {
+  const calls = [];
+  const device = fakeDevice({ read: true }, calls, async () => { throw new Error("not authorized"); });
+  await assert.rejects(subscribePredictions(device, "svc", "char", () => {}), /secure connection/);
+  assert.deepEqual(calls, ["read"]);
+});
+
+test("still works with firmware that has no security", async () => {
+  const calls = [];
+  await subscribePredictions(fakeDevice({ read: false }, calls), "svc", "char", () => {});
+  assert.deepEqual(calls, ["notify"]);
+});
+
 test("reports missing configuration and notification failures", async () => {
   await assert.rejects(subscribePredictions({}, "", "", () => {}), /VITE_BLE_SERVICE_UUID/);
   const characteristic = new EventTarget();
