@@ -1,0 +1,21 @@
+# PostgreSQL for local development and tests. Keep the major version equal to Neon's.
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: spokiy
+      POSTGRES_PASSWORD: spokiy
+      POSTGRES_DB: spokiy
+    ports:
+      # Local access only; 54329 avoids clashing with other PostgreSQL servers.
+      - "127.0.0.1:54329:5432"
+    volumes:
+      - spokiy-db:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U spokiy -d spokiy"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  spokiy-db:

@@ -1,8 +1,9 @@
-import sqlite3
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from pathlib import Path
 
+from psycopg import IntegrityError, connect
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 from starlette.concurrency import run_in_threadpool
 
 
@@ -18,39 +19,10 @@ CREATE TABLE IF NOT EXISTS live_predictions(user_id TEXT PRIMARY KEY REFERENCES 
 """
 
 
-class SQLiteDatabase:
-    integrity_error = sqlite3.IntegrityError
-
-    def __init__(self, path):
-        if path != ':memory:':
-            Path(path).resolve().parent.mkdir(parents=True, exist_ok=True)
-        self.connection = sqlite3.connect(path, check_same_thread=False)
-        self.connection.row_factory = sqlite3.Row
-        self.connection.executescript('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;' + SCHEMA)
-        columns = self.connection.execute('PRAGMA table_info(users)')
-        if 'role' not in {row['name'] for row in columns}:
-            self.connection.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
-
-    def request(self, use_database):
-        return nullcontext()
-
-    def execute(self, statement, parameters=()):
-        return self.connection.execute(statement, parameters)
-
-    def transaction(self):
-        return self.connection
-
-    def close(self):
-        self.connection.close()
-
-
 class PostgresDatabase:
-    def __init__(self, url):
-        from psycopg import IntegrityError
-        from psycopg.rows import dict_row
-        from psycopg_pool import ConnectionPool
+    integrity_error = IntegrityError
 
-        self.integrity_error = IntegrityError
+    def __init__(self, url, migration_url=None):
         self.request_connection = ContextVar('postgres_request_connection')
         self.pool = ConnectionPool(
             url, min_size=0, max_size=4, open=True,
@@ -58,7 +30,8 @@ class PostgresDatabase:
             check=ConnectionPool.check_connection,
         )
         try:
-            with self.pool.connection() as connection, connection.transaction():
+            schema_connection = connect(migration_url, autocommit=True) if migration_url else self.pool.connection()
+            with schema_connection as connection, connection.transaction():
                 connection.execute('SELECT pg_advisory_xact_lock(5460385)')
                 connection.execute(SCHEMA)
         except Exception:
@@ -86,7 +59,3 @@ class PostgresDatabase:
 
     def close(self):
         self.pool.close()
-
-
-def open_database(path, url=None):
-    return PostgresDatabase(url) if url else SQLiteDatabase(path)

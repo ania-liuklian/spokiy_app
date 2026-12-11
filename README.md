@@ -7,13 +7,15 @@ React/Vite frontend and a Python FastAPI backend for activity measurements read 
 - Python **3.10 or later** for the FastAPI backend.
 - Node.js **24 or later** for the frontend.
 - pnpm **10.34.3** for the frontend.
+- Docker Desktop, for the local PostgreSQL database.
 - Two terminals, starting in `spokiy_app/`.
 
 ## Run the backend
 
-In PowerShell:
+In PowerShell, start the database first. Keep Docker Desktop running:
 
 ```powershell
+docker compose up -d --wait
 cd backend
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -26,7 +28,7 @@ Copy `.env.example` only for initial setup; preserve your configuration on subse
 
 The API listens at **http://127.0.0.1:3001**. Open http://127.0.0.1:3001/api/health to check it. For normal operation without file watching, omit `--reload`. Uvicorn command-line options determine the host and port. Stop with Ctrl+C.
 
-SQLite tables are created automatically in `backend/data/spokiy.sqlite`. Accounts, sessions, profiles, devices, and measurements survive restarts. This directory and `.env` are excluded from Git. Paths are relative to the backend working directory. No separate database installation is needed.
+The backend requires PostgreSQL and refuses to start without `DATABASE_URL`. Tables are created automatically. Local data is kept in a Docker volume and survives restarts; `docker compose down` stops the database, and adding `-v` also deletes its data. If you have an older `.env` with `DATABASE_PATH`, replace that line with the `DATABASE_URL` line from `.env.example`.
 
 Configuration in `backend/.env`:
 
@@ -35,7 +37,8 @@ Configuration in `backend/.env`:
 | `HOST` | `127.0.0.1` | Bind address |
 | `PORT` | `3001` | API port |
 | `FRONTEND_ORIGIN` | `http://localhost:8443` | Exact allowed browser origin |
-| `DATABASE_PATH` | `./data/spokiy.sqlite` | SQLite file |
+| `DATABASE_URL` | none (required) | PostgreSQL connection string; `.env.example` has the local Docker one |
+| `DATABASE_URL_UNPOOLED` | none | Optional direct connection used to create tables; needed for Neon's pooler |
 | `COOKIE_SECURE` | `false` | Set to `true` behind HTTPS in production |
 
 ## Run the frontend
@@ -176,7 +179,7 @@ cd backend
 python -m unittest discover -s test -p "test_*.py"
 ```
 
-Tests use an isolated temporary SQLite file and exercise registration, login/logout, validation, profile persistence, restart persistence, device ownership, atomic batch validation, duplicate uploads, summaries, and history.
+Start the database first with `docker compose up -d --wait`. Each test creates its own temporary PostgreSQL database and drops it afterward. Tests ignore `DATABASE_URL`; to use a different local server, set `TEST_DATABASE_URL`. Remote servers are refused. They exercise registration, login/logout, validation, profile persistence, restart persistence, device ownership, atomic batch validation, duplicate uploads, summaries, and history.
 
 To check frontend types and test the full HTTP flow through the actual Vite development and preview proxies:
 
@@ -192,12 +195,14 @@ The frontend test builds the app and starts a temporary FastAPI backend; set `SP
 
 For a free demo, create a Blueprint in the [Render dashboard](https://dashboard.render.com/) and connect this GitHub repository. The root `render.yaml` provisions one Free web service. Open its `onrender.com` URL for the app and use `/api/health` to check FastAPI. The container serves the built frontend and the API on the same HTTPS origin.
 
-Use test accounts for this deployment. Render Free can take about a minute to wake after 15 minutes idle, and the SQLite database is reset on spin-down, restart, and redeploy. Keep the workspace on the Free plan without a payment method to avoid overage charges.
+Use test accounts for this deployment. Render Free can take about a minute to wake after 15 minutes idle. Keep the workspace on the Free plan without a payment method to avoid overage charges.
 
-To keep data on Render Free, create a free Postgres project in [Neon](https://console.neon.tech/) and copy its pooled connection string. In the Render service's **Environment** tab, add `DATABASE_URL` with that connection string and redeploy. Keep the connection string in Render's environment settings. FastAPI initializes the PostgreSQL tables on startup. Local development defaults to SQLite when `DATABASE_URL` is unset.
+Render needs a Postgres database: create a free project in [Neon](https://console.neon.tech/). In the Render service's **Environment** tab, set `DATABASE_URL` to the pooled connection string and `DATABASE_URL_UNPOOLED` to the direct connection string, then redeploy. Without `DATABASE_URL` the deployment fails. Keep both values in Render's environment settings. FastAPI uses the direct connection to initialize tables on startup and the pooled connection for requests.
 
-A new PostgreSQL database starts empty. Back up any SQLite database you want to retain before switching. Restarting Render will discard any SQLite data still held on its temporary filesystem.
+A new PostgreSQL database starts empty.
 
-This is a single-process backend suitable for local development and an initial small deployment. Before public deployment, serve both apps over HTTPS (preferably through the same origin), set `COOKIE_SECURE=true`, set the exact frontend origin, back up SQLite using a consistent SQLite backup procedure, and add password recovery/email verification as needed. The in-memory authentication limiter is per process and resets on restart; use a shared limiter when scaling. The API currently has no password recovery, account deletion, or device removal endpoints.
+For local development use the Docker database. **`.env.local` currently points to Neon's production branch**, so running the backend with `--env-file .env.local` changes real data. To test against Neon, check out a separate branch first with `neon checkout <name>`.
+
+This is a single-process backend suitable for local development and an initial small deployment. Before public deployment, serve both apps over HTTPS (preferably through the same origin), set `COOKIE_SECURE=true`, set the exact frontend origin, set up database backups, and add password recovery/email verification as needed. The in-memory authentication limiter is per process and resets on restart; use a shared limiter when scaling. The API currently has no password recovery, account deletion, or device removal endpoints.
 
 FastAPI documentation: https://fastapi.tiangolo.com/

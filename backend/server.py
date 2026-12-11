@@ -14,7 +14,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from database import open_database
+from database import PostgresDatabase
 
 
 def now():
@@ -53,11 +53,18 @@ def number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def create_app(database_path=None, origin=None, secure=None):
+def create_app(database_url=None, origin=None, secure=None):
     origin = origin or os.getenv('FRONTEND_ORIGIN', 'http://localhost:8443')
     secure = secure if secure is not None else os.getenv('COOKIE_SECURE') == 'true'
-    database_url = os.getenv('DATABASE_URL') if database_path is None else None
-    db = open_database(database_path or os.getenv('DATABASE_PATH', './data/spokiy.sqlite'), database_url)
+    migration_url = None
+    if database_url is None:
+        database_url = os.getenv('DATABASE_URL')
+        # Only pair the direct URL with DATABASE_URL: an explicit database_url must
+        # never create tables in whichever database the environment points at.
+        migration_url = os.getenv('DATABASE_URL_UNPOOLED')
+    if not database_url:
+        raise RuntimeError('DATABASE_URL is not set; a PostgreSQL connection string is required')
+    db = PostgresDatabase(database_url, migration_url)
     limits = {}
 
     @asynccontextmanager

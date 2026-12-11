@@ -1,11 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer as netServer } from "node:net";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer, preview } from "vite";
 
@@ -17,10 +14,14 @@ test("frontend dev and preview proxy authenticated API requests", async () => {
   await once(socket, "listening");
   const port = socket.address().port;
   await new Promise(resolve => socket.close(resolve));
-  const directory = await mkdtemp(join(tmpdir(), "spokiy-proxy-"));
-  const backend = spawn(process.env.SPOKIY_PYTHON || "python", ["-m", "uvicorn", "server:create_app", "--factory", "--host", "127.0.0.1", "--port", String(port)], {
+  const python = process.env.SPOKIY_PYTHON || "python";
+  const helper = fileURLToPath(new URL("../../backend/test/temporary_database.py", import.meta.url));
+  const database = (...args) => execFileSync(python, [helper, ...args], { encoding: "utf8" }).trim();
+  const databaseUrl = database("create");
+  const backend = spawn(python, ["-m", "uvicorn", "server:create_app", "--factory", "--host", "127.0.0.1", "--port", String(port)], {
     cwd: fileURLToPath(new URL("../../backend/", import.meta.url)),
-    env: { ...process.env, DATABASE_PATH: join(directory, "test.sqlite") }, stdio: "ignore"
+    // Override both URLs so this test never touches a database set in the shell.
+    env: { ...process.env, DATABASE_URL: databaseUrl, DATABASE_URL_UNPOOLED: "" }, stdio: "ignore"
   });
   const oldTarget = process.env.API_PROXY_TARGET;
   process.env.API_PROXY_TARGET = `http://127.0.0.1:${port}`;
@@ -30,7 +31,7 @@ test("frontend dev and preview proxy authenticated API requests", async () => {
     if (backend.exitCode !== null) break;
     await new Promise(resolve => setTimeout(resolve, 100));
   }
-  if (!ready) { backend.kill(); await rm(directory, {recursive: true, force: true}); throw new Error("FastAPI backend did not start; install backend requirements and set SPOKIY_PYTHON if needed"); }
+  if (!ready) { backend.kill(); database("drop", databaseUrl); throw new Error("FastAPI backend did not start; install backend requirements and set SPOKIY_PYTHON if needed"); }
   const root = fileURLToPath(new URL("../", import.meta.url));
   let dev;
   let built;
@@ -94,7 +95,7 @@ test("frontend dev and preview proxy authenticated API requests", async () => {
     if (dev) await dev.close();
     if (built) await new Promise((resolve) => built.httpServer.close(resolve));
     if (backend.exitCode === null) { backend.kill(); await once(backend, "exit"); }
-    await rm(directory, { recursive: true, force: true });
+    database("drop", databaseUrl);
     if (oldTarget === undefined) delete process.env.API_PROXY_TARGET;
     else process.env.API_PROXY_TARGET = oldTarget;
   }

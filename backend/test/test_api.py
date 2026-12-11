@@ -1,17 +1,16 @@
 ﻿import hashlib
-from contextlib import closing
-import sqlite3
-import tempfile
+import os
 import unittest
-from pathlib import Path
+from unittest import mock
+import psycopg
 from fastapi.testclient import TestClient
 from server import create_app
+from temporary_database import temporary_database
 
 class APITest(unittest.TestCase):
     def test_contract_and_persistence(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = str(Path(directory) / 'test.sqlite')
-            with TestClient(create_app(path)) as client:
+        with temporary_database() as url:
+            with TestClient(create_app(url)) as client:
                 self.assertEqual(client.get('/api/health').status_code, 200)
                 self.assertEqual(client.get('/api/profile').status_code, 401)
                 self.assertEqual(client.get('/api/health', headers={'Origin': 'https://evil.example'}).status_code, 403)
@@ -37,19 +36,19 @@ class APITest(unittest.TestCase):
                 self.assertEqual(client.get('/api/activity/history'+bounds).json()['days'][0]['averageHeartRate'], 75)
                 self.assertEqual(client.post('/api/auth/logout', json={}).status_code, 200)
                 self.assertEqual(client.get('/api/auth/me').status_code, 401)
-            with closing(sqlite3.connect(path)) as db, db:
+            with psycopg.connect(url) as db:
                 salt = '0123456789abcdef0123456789abcdef'
                 digest = hashlib.scrypt(b'node-password-123', salt=salt.encode(), n=16384, r=8, p=1, dklen=64).hex()
-                db.execute('UPDATE users SET password=?', (salt + ':' + digest,))
-            with TestClient(create_app(path)) as client:
+                db.execute('UPDATE users SET password=%s', (salt + ':' + digest,))
+            with TestClient(create_app(url)) as client:
                 self.assertEqual(client.post('/api/auth/login', json={'email': 'alex@example.com', 'password': 'node-password-123'}).status_code, 200)
                 self.assertEqual(client.get('/api/profile').json()['profile']['firstName'], 'Alex')
                 self.assertEqual(client.get('/api/activity/summary'+bounds).json()['steps'], 50)
                 self.assertEqual(client.post('/api/auth/logout', content='{}').status_code, 415)
                 self.assertEqual(client.post('/api/auth/logout', content='{', headers={'content-type': 'application/json'}).status_code, 400)
     def test_monitoring_requires_explicit_access_and_revocation(self):
-        with tempfile.TemporaryDirectory() as directory:
-            with TestClient(create_app(str(Path(directory) / 'monitor.sqlite'))) as user:
+        with temporary_database() as url:
+            with TestClient(create_app(url)) as user:
                 account = user.post('/api/auth/register', json={'email': 'user@example.com', 'password': 'a-secure-password', 'role': 'user'}).json()['user']
                 self.assertEqual(account['role'], 'user')
                 # Multiple browser sessions share this application's database.
@@ -74,6 +73,20 @@ class APITest(unittest.TestCase):
                     self.assertEqual(admin.get('/api/monitoring/users').json()['users'][0]['activity'], 'Lying')
                     self.assertEqual(user.delete('/api/monitoring/grants', params={'adminId': grant.json()['admin']['id']}).status_code, 200)
                     self.assertEqual(admin.get('/api/monitoring/users').json()['users'], [])
+
+    def test_requires_database_url(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop('DATABASE_URL', None)
+            with self.assertRaisesRegex(RuntimeError, 'DATABASE_URL is not set'):
+                create_app()
+
+    def test_explicit_url_ignores_environment(self):
+        with temporary_database() as url, temporary_database() as other:
+            with mock.patch.dict(os.environ, {'DATABASE_URL': other, 'DATABASE_URL_UNPOOLED': other}):
+                with TestClient(create_app(url)) as client:
+                    self.assertEqual(client.get('/api/auth/me').status_code, 401)
+            with psycopg.connect(other) as db:
+                self.assertIsNone(db.execute("SELECT to_regclass('users')").fetchone()[0])
 
 
 if __name__ == '__main__':
