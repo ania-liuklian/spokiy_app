@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS measurements(device_id TEXT NOT NULL REFERENCES devic
 CREATE INDEX IF NOT EXISTS measurements_time ON measurements(device_id,recorded_at);
 CREATE TABLE IF NOT EXISTS monitoring_grants(user_id TEXT NOT NULL REFERENCES users(id), admin_id TEXT NOT NULL REFERENCES users(id), PRIMARY KEY(user_id, admin_id));
 CREATE TABLE IF NOT EXISTS live_predictions(user_id TEXT PRIMARY KEY REFERENCES users(id), activity TEXT NOT NULL, confidence DOUBLE PRECISION NOT NULL, device_time BIGINT NOT NULL, received_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS activity_periods(id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),activity TEXT NOT NULL,started_at TEXT NOT NULL,ended_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS activity_periods_user ON activity_periods(user_id,ended_at);
+CREATE INDEX IF NOT EXISTS activity_periods_time ON activity_periods(ended_at);
 """
 
 

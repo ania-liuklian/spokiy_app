@@ -17,6 +17,11 @@ from fastapi.staticfiles import StaticFiles
 from database import PostgresDatabase
 
 
+# Predictions further apart than this belong to separate activity periods.
+PERIOD_GAP = timedelta(seconds=30)
+HISTORY_RETENTION = timedelta(days=30)
+
+
 def now():
     return datetime.now(timezone.utc)
 
@@ -306,9 +311,31 @@ def create_app(database_url=None, origin=None, secure=None):
             fail(400, 'Invalid confidence')
         if not number(device_time) or device_time % 1 or not 0 <= device_time <= 4294967295:
             fail(400, 'Invalid deviceTime')
-        received = iso(now())
-        with db.transaction():
-            db.execute('INSERT INTO live_predictions VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET activity=excluded.activity,confidence=excluded.confidence,device_time=excluded.device_time,received_at=excluded.received_at', (user['id'], label, confidence, int(device_time), received))
+        current = now()
+        received = iso(current)
+        # One statement saves the latest prediction and the history in a single
+        # round trip. While predictions keep arriving, the user's latest period is
+        # extended to this moment; a new one starts when the activity changes, or
+        # after a gap, so time without a connected tracker is not counted.
+        started = db.execute('''
+            WITH live AS (
+                INSERT INTO live_predictions VALUES(?,?,?,?,?)
+                ON CONFLICT(user_id) DO UPDATE SET activity=excluded.activity,confidence=excluded.confidence,device_time=excluded.device_time,received_at=excluded.received_at
+            ), latest AS (
+                SELECT id FROM activity_periods WHERE user_id=? AND ended_at>=?
+                ORDER BY ended_at DESC, started_at DESC LIMIT 1
+            ), extended AS (
+                UPDATE activity_periods p SET ended_at=? FROM latest WHERE p.id=latest.id RETURNING p.activity
+            )
+            INSERT INTO activity_periods(id,user_id,activity,started_at,ended_at)
+            SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM extended WHERE activity=?)
+        ''', (
+            user['id'], label, confidence, int(device_time), received,
+            user['id'], iso(current - PERIOD_GAP), received,
+            str(uuid.uuid4()), user['id'], label, received, received, label,
+        )).rowcount
+        if started:
+            db.execute('DELETE FROM activity_periods WHERE ended_at<?', (iso(current - HISTORY_RETENTION),))
         return {'ok': True, 'receivedAt': received}
 
     @app.get('/api/monitoring/users')
@@ -322,12 +349,24 @@ def create_app(database_url=None, origin=None, secure=None):
     @app.get('/api/activity/{kind}')
     async def activity(kind: str, request: Request):
         user = user_for(request)
-        if kind not in ('summary', 'history'):
+        if kind not in ('summary', 'history', 'periods'):
             fail(404, 'Endpoint not found')
         start = timestamp(request.query_params.get('from') or now().strftime('%Y-%m-%dT00:00:00Z'))
         end = timestamp(request.query_params.get('to') or iso(now()))
         if start >= end or datetime.fromisoformat(end.replace('Z', '+00:00')) - datetime.fromisoformat(start.replace('Z', '+00:00')) > timedelta(days=366):
             fail(400, 'Use a time range greater than zero and at most 366 days')
+        if kind == 'periods':
+            # Clip to the range, so a period crossing midnight is split correctly.
+            oldest = max(start, iso(now() - HISTORY_RETENTION))
+            rows = db.execute('SELECT activity,started_at,ended_at FROM activity_periods WHERE user_id=? AND ended_at>=? AND started_at<? ORDER BY started_at DESC', (user['id'], oldest, end)).fetchall()
+            periods, totals = [], {}
+            for row in rows:
+                began, ended = max(row['started_at'], oldest), min(row['ended_at'], end)
+                seconds = (datetime.fromisoformat(ended.replace('Z', '+00:00')) - datetime.fromisoformat(began.replace('Z', '+00:00'))).total_seconds()
+                totals[row['activity']] = totals.get(row['activity'], 0) + seconds
+                if len(periods) < 50:
+                    periods.append({'activity': row['activity'], 'startedAt': began, 'endedAt': ended, 'seconds': seconds})
+            return {'from': start, 'to': end, 'totals': totals, 'periods': periods}
         where = ' FROM measurements m JOIN devices d ON d.id=m.device_id WHERE d.user_id=? AND m.recorded_at>=? AND m.recorded_at<?'
         if kind == 'summary':
             row = db.execute('SELECT COALESCE(SUM(m.steps),0) AS steps, AVG(m.heart_rate) AS "averageHeartRate", COUNT(*) AS samples' + where, (user['id'], start, end)).fetchone()

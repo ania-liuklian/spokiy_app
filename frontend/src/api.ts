@@ -41,6 +41,10 @@ export type Profile = {
 };
 export type Device = { id: string; identifier: string; name: string; created_at: string };
 export type Summary = { steps: number; averageHeartRate: number | null; samples: number };
+export type ActivityPeriods = {
+  totals: Record<string, number>; // Seconds per activity.
+  periods: { activity: string; startedAt: string; endedAt: string; seconds: number }[];
+};
 export type ActivityDay = { date: string; steps: number; averageHeartRate: number | null };
 
 // Called by the Bluetooth reader after decoding firmware notifications.

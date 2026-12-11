@@ -1,9 +1,11 @@
 ﻿import hashlib
 import os
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 import psycopg
 from fastapi.testclient import TestClient
+import server
 from server import create_app
 from temporary_database import temporary_database
 
@@ -73,6 +75,45 @@ class APITest(unittest.TestCase):
                     self.assertEqual(admin.get('/api/monitoring/users').json()['users'][0]['activity'], 'Lying')
                     self.assertEqual(user.delete('/api/monitoring/grants', params={'adminId': grant.json()['admin']['id']}).status_code, 200)
                     self.assertEqual(admin.get('/api/monitoring/users').json()['users'], [])
+
+    def test_activity_periods(self):
+        clock = [datetime.now(timezone.utc).replace(microsecond=0) - timedelta(days=1)]
+        with temporary_database() as url, mock.patch.object(server, 'now', lambda: clock[0]):
+            with TestClient(create_app(url)) as client:
+                def register(client, email):
+                    return client.post('/api/auth/register', json={'email': email, 'password': 'a-secure-password'}).json()['user']['id']
+                def send(client, uid, activity, after=0):
+                    clock[0] += timedelta(seconds=after)
+                    body = {'userId': uid, 'activity': activity, 'confidence': 0.9, 'deviceTime': 1}
+                    self.assertEqual(client.post('/api/predictions', json=body).status_code, 200)
+                def periods(client, start, end):
+                    stamp = {'from': server.iso(start), 'to': server.iso(end)}
+                    return client.get('/api/activity/periods', params=stamp).json()
+                self.assertEqual(client.get('/api/activity/periods').status_code, 401)
+                uid, begin = register(client, 'user@example.com'), clock[0]
+                send(client, uid, 'Walking')
+                send(client, uid, 'Walking', 20)
+                send(client, uid, 'Walking', 20)      # Same activity: one period of 40 s.
+                send(client, uid, 'Lying', 10)        # Change: Walking ends here, at 50 s.
+                send(client, uid, 'Lying', 30)        # Exactly the allowed gap.
+                send(client, uid, 'Lying', 600)       # Tracker was off: a new period.
+                other = TestClient(client.app)
+                send(other, register(other, 'other@example.com'), 'Running', 1)
+                self.assertEqual(other.get('/api/activity/periods', params={'from': server.iso(begin), 'to': server.iso(clock[0] + timedelta(seconds=1))}).json()['totals'], {'Running': 0})
+
+                result = periods(client, begin, clock[0] + timedelta(seconds=1))
+                self.assertEqual([(p['activity'], p['seconds']) for p in result['periods']], [('Lying', 0), ('Lying', 30), ('Walking', 50)])
+                self.assertEqual(result['totals'], {'Lying': 30, 'Walking': 50})
+                # Periods crossing the edges of the range are clipped.
+                clipped = periods(client, begin + timedelta(seconds=40), begin + timedelta(seconds=60))
+                self.assertEqual(clipped['totals'], {'Lying': 10, 'Walking': 10})
+
+                clock[0] += timedelta(days=31)
+                client.post('/api/auth/login', json={'email': 'user@example.com', 'password': 'a-secure-password'})
+                self.assertEqual(periods(client, begin, clock[0])['periods'], [])
+                send(client, uid, 'Stairs')
+            with psycopg.connect(url) as db:
+                self.assertEqual(db.execute('SELECT activity FROM activity_periods').fetchall(), [('Stairs',)])
 
     def test_requires_database_url(self):
         with mock.patch.dict(os.environ):

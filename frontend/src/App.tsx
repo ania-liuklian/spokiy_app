@@ -1,4 +1,5 @@
 import { type Prediction } from "./predictions";
+import { ActivityHistory } from "./ActivityHistory";
 import { pairDevice, subscribePredictions, type Bluetooth, type BluetoothDevice } from "./bluetooth";
 import { FormEvent, ReactNode, useEffect, useState, useCallback, useRef } from "react";
 import {
@@ -605,6 +606,7 @@ function App() {
               </div>
               <p className="mt-2 text-xs text-[#748078]">Predictions do not update step counts.</p>
             </section>
+            <ActivityHistory key={user.id} live={bleSubscribed} refreshKey={summary} />
             <section className="mb-6 rounded-2xl border border-[#e3e8e4] bg-white p-6">
               <h2 className="font-bold">Share activity with an administrator</h2>
               <p className="mt-2 text-sm text-[#748078]">Only administrators you add can see your latest activity. You can revoke access at any time.</p>

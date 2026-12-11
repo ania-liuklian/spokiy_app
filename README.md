@@ -80,7 +80,7 @@ The tracker firmware creates a custom service on ST's `BLE_AT_Server`. The websi
 
 Build and flash the main STM32 firmware with `HAR_BLE_ENABLED` set to `1` in `Core/Inc/har_ble.h` (the default). The STM32WB5MMG module must already have a compatible ST BLE stack and `BLE_AT_Server` installed; see the repository's [BLE setup guide](../firmware/BLE_SETUP.md). Power-cycle the board after flashing, then use **Connect device** and choose `Spokiy` if it appears. Chrome or Edge on a Bluetooth-capable Windows computer and localhost or HTTPS are required; iPhone browsers do not support this Web Bluetooth flow. Close the phone's BLE connection first if the board cannot accept another connection.
 
-Check the service with a BLE scanner and test notifications on the board. The implementation is unverified on hardware. The latest prediction is saved for explicitly authorized administrators; predictions are not uploaded as steps. They are sent as newline-terminated UTF-8 text split into notifications of at most 18 bytes; the browser reassembles them.
+Check the service with a BLE scanner and test notifications on the board. The implementation is unverified on hardware. The latest prediction is saved for explicitly authorized administrators; predictions are not uploaded as steps. The server also keeps a 30-day activity history that only the user can see. It stores one row per period of the same activity, not every prediction; a gap of more than 30 seconds starts a new period. They are sent as newline-terminated UTF-8 text split into notifications of at most 18 bytes; the browser reassembles them.
 
 To override the UUIDs for a compatible server, set `VITE_BLE_SERVICE_UUID` and `VITE_BLE_CHARACTERISTIC_UUID` in the frontend environment before starting Vite. Both must match the running firmware.
 
@@ -108,6 +108,7 @@ Requests and responses use JSON. Errors return `{ "error": "message" }`. For POS
 | POST | `/api/devices/:id/measurements` | `{ measurements: [...] }`; returns `{ inserted, duplicates }` |
 | GET | `/api/activity/summary?from=...&to=...` | Total steps, average heart rate, sample count |
 | GET | `/api/activity/history?from=...&to=...` | Daily totals grouped by UTC date |
+| GET | `/api/activity/periods?from=...&to=...` | Seconds per predicted activity and the 50 most recent periods |
 
 All endpoints except health, registration, and login require a session. Device registration is idempotent per user and browser device identifier. Uploads to another user's device return 404. Registering a browser identifier records the association; it does not prove physical ownership of the hardware.
 
