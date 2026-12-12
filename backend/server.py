@@ -20,6 +20,11 @@ from database import PostgresDatabase
 # Predictions further apart than this belong to separate activity periods.
 PERIOD_GAP = timedelta(seconds=30)
 HISTORY_RETENTION = timedelta(days=30)
+# Lying that follows a moving activity this closely raises an alert for admins.
+SUDDEN_CHANGE = timedelta(seconds=5)
+MOVING = ('Walking', 'Running', 'Stairs')
+# How long an undismissed alert stays on the administrator's panel.
+ALERT_VISIBLE = timedelta(hours=24)
 
 
 def now():
@@ -317,8 +322,23 @@ def create_app(database_url=None, origin=None, secure=None):
         # round trip. While predictions keep arriving, the user's latest period is
         # extended to this moment; a new one starts when the activity changes, or
         # after a gap, so time without a connected tracker is not counted.
+        #
+        # It also records an alert when the user lies down within SUDDEN_CHANGE
+        # of a walking, running or stairs period ending (a period ends when the
+        # next, different prediction arrives). A brief prediction in between
+        # (Stationary while falling) does not hide the change, but someone who
+        # was already lying does not raise a new alert with every prediction.
+        # All parts of the statement see the rows as they were before it ran.
         started = db.execute('''
-            WITH live AS (
+            WITH previous AS (
+                SELECT activity FROM live_predictions WHERE user_id=?
+            ), alert AS (
+                INSERT INTO activity_alerts(id,user_id,from_activity,to_activity,created_at)
+                SELECT ?,?,p.activity,?,? FROM activity_periods p
+                WHERE ?='Lying' AND p.user_id=? AND p.activity IN (?,?,?) AND p.ended_at>=?
+                  AND NOT EXISTS (SELECT 1 FROM previous WHERE activity='Lying')
+                ORDER BY p.ended_at DESC LIMIT 1
+            ), live AS (
                 INSERT INTO live_predictions VALUES(?,?,?,?,?)
                 ON CONFLICT(user_id) DO UPDATE SET activity=excluded.activity,confidence=excluded.confidence,device_time=excluded.device_time,received_at=excluded.received_at
             ), latest AS (
@@ -330,12 +350,16 @@ def create_app(database_url=None, origin=None, secure=None):
             INSERT INTO activity_periods(id,user_id,activity,started_at,ended_at)
             SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM extended WHERE activity=?)
         ''', (
+            user['id'],
+            str(uuid.uuid4()), user['id'], label, received,
+            label, user['id'], *MOVING, iso(current - SUDDEN_CHANGE),
             user['id'], label, confidence, int(device_time), received,
             user['id'], iso(current - PERIOD_GAP), received,
             str(uuid.uuid4()), user['id'], label, received, received, label,
         )).rowcount
         if started:
             db.execute('DELETE FROM activity_periods WHERE ended_at<?', (iso(current - HISTORY_RETENTION),))
+            db.execute('DELETE FROM activity_alerts WHERE created_at<?', (iso(current - HISTORY_RETENTION),))
         return {'ok': True, 'receivedAt': received}
 
     @app.get('/api/monitoring/users')
@@ -344,7 +368,26 @@ def create_app(database_url=None, origin=None, secure=None):
         if user['role'] != 'admin':
             fail(403, 'Administrator account required')
         rows = db.execute('SELECT u.id,u.email,p.activity,p.confidence,p.device_time AS "deviceTime",p.received_at AS "receivedAt" FROM monitoring_grants g JOIN users u ON u.id=g.user_id LEFT JOIN live_predictions p ON p.user_id=u.id WHERE g.admin_id=? ORDER BY u.email', (user['id'],))
-        return {'users': [dict(row) for row in rows]}
+        alerts = db.execute('''
+            SELECT a.id,a.user_id AS "userId",u.email,a.from_activity AS "fromActivity",a.to_activity AS "toActivity",a.created_at AS "createdAt"
+            FROM activity_alerts a JOIN monitoring_grants g ON g.user_id=a.user_id AND g.admin_id=? JOIN users u ON u.id=a.user_id
+            WHERE a.created_at>=? AND NOT EXISTS (SELECT 1 FROM alert_dismissals d WHERE d.alert_id=a.id AND d.admin_id=?)
+            ORDER BY a.created_at DESC LIMIT 20
+        ''', (user['id'], iso(now() - ALERT_VISIBLE), user['id']))
+        return {'users': [dict(row) for row in rows], 'alerts': [dict(row) for row in alerts]}
+
+    @app.post('/api/monitoring/alerts/{alert_id}/dismiss')
+    async def dismiss_alert(alert_id: str, request: Request):
+        user = user_for(request)
+        if user['role'] != 'admin':
+            fail(403, 'Administrator account required')
+        # Only an administrator who may see the user can dismiss their alert.
+        visible = db.execute('SELECT 1 FROM activity_alerts a JOIN monitoring_grants g ON g.user_id=a.user_id WHERE a.id=? AND g.admin_id=?', (alert_id, user['id'])).fetchone()
+        if not visible:
+            fail(404, 'Alert not found')
+        with db.transaction():
+            db.execute('INSERT INTO alert_dismissals VALUES(?,?) ON CONFLICT(alert_id,admin_id) DO NOTHING', (alert_id, user['id']))
+        return {'ok': True}
 
     @app.get('/api/activity/{kind}')
     async def activity(kind: str, request: Request):

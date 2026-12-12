@@ -76,6 +76,47 @@ class APITest(unittest.TestCase):
                     self.assertEqual(user.delete('/api/monitoring/grants', params={'adminId': grant.json()['admin']['id']}).status_code, 200)
                     self.assertEqual(admin.get('/api/monitoring/users').json()['users'], [])
 
+    def test_sudden_lying_alerts_monitoring_admins(self):
+        clock = [datetime.now(timezone.utc).replace(microsecond=0)]
+        with temporary_database() as url, mock.patch.object(server, 'now', lambda: clock[0]):
+            with TestClient(create_app(url)) as user:
+                uid = user.post('/api/auth/register', json={'email': 'user@example.com', 'password': 'a-secure-password'}).json()['user']['id']
+                admin, stranger = TestClient(user.app), TestClient(user.app)
+                admin.post('/api/auth/register', json={'email': 'admin@example.com', 'password': 'a-secure-password', 'role': 'admin'})
+                stranger.post('/api/auth/register', json={'email': 'other@example.com', 'password': 'a-secure-password', 'role': 'admin'})
+                user.post('/api/monitoring/grants', json={'email': 'admin@example.com'})
+                def send(activity, after=1):
+                    clock[0] += timedelta(seconds=after)
+                    body = {'userId': uid, 'activity': activity, 'confidence': 0.9, 'deviceTime': 1}
+                    self.assertEqual(user.post('/api/predictions', json=body).status_code, 200)
+                def alerts(client=admin):
+                    return client.get('/api/monitoring/users').json()['alerts']
+
+                send('Walking', 0)
+                send('Stationary')
+                send('Lying')                 # Within 5 s of walking: an alert.
+                send('Lying')                 # Still lying: no second alert.
+                found = alerts()
+                self.assertEqual([(a['email'], a['fromActivity'], a['toActivity']) for a in found], [('user@example.com', 'Walking', 'Lying')])
+                self.assertEqual(alerts(stranger), [])
+                send('Running')
+                send('Stationary', 3)         # Running is seen to end here.
+                send('Lying', 6)              # 6 s later: a calm lie-down.
+                send('Stairs')
+                send('Lying', 10)             # Same, after a longer pause.
+                self.assertEqual(len(alerts()), 1)
+
+                self.assertEqual(stranger.post(f"/api/monitoring/alerts/{found[0]['id']}/dismiss", json={}).status_code, 404)
+                self.assertEqual(user.post(f"/api/monitoring/alerts/{found[0]['id']}/dismiss", json={}).status_code, 403)
+                self.assertEqual(admin.post(f"/api/monitoring/alerts/{found[0]['id']}/dismiss", json={}).status_code, 200)
+                self.assertEqual(alerts(), [])
+
+                send('Running')
+                send('Lying')
+                self.assertEqual(len(alerts()), 1)
+                clock[0] += timedelta(hours=25)
+                self.assertEqual(alerts(), [])   # Old alerts leave the panel.
+
     def test_activity_periods(self):
         clock = [datetime.now(timezone.utc).replace(microsecond=0) - timedelta(days=1)]
         with temporary_database() as url, mock.patch.object(server, 'now', lambda: clock[0]):

@@ -86,6 +86,10 @@ function Icon({ name, className = "h-5 w-5" }: { name: IconName; className?: str
   );
 }
 
+// Raised by the backend when a monitored user lies down right after walking,
+// running or climbing stairs. It is not fall detection, only a prompt to check.
+type ActivityAlert = { id: string; userId: string; email: string; fromActivity: string; toActivity: string; createdAt: string };
+
 function App() {
   const [user, setUser] = useState<User | null>(null);
   const [checkingSession, setCheckingSession] = useState(true);
@@ -110,6 +114,7 @@ function App() {
   const [admins, setAdmins] = useState<{ id: string; email: string }[]>([]);
   const [monitorEmail, setMonitorEmail] = useState("");
   const [activityNotice, setActivityNotice] = useState("");
+  const [alerts, setAlerts] = useState<ActivityAlert[]>([]);
   const previousActivity = useRef<Map<string, string> | null>(null);
   const [monitorError, setMonitorError] = useState("");
   const uploadQueue = useRef<Promise<void>>(Promise.resolve());
@@ -220,11 +225,13 @@ function App() {
     if (!user) return;
     try {
       if (user.role === "admin") {
-        const users = (await api<{ users: typeof monitored }>("/monitoring/users")).users;
+        const result = await api<{ users: typeof monitored; alerts: ActivityAlert[] }>("/monitoring/users");
+        const users = result.users;
+        setAlerts(result.alerts);
         const previous = previousActivity.current;
         if (previous) {
           const changed = users.find(person => person.activity && previous.has(person.id) && previous.get(person.id) !== person.activity);
-          if (changed) setActivityNotice(`${changed.email}: ${previous.get(changed.id)} ? ${changed.activity}`);
+          if (changed) setActivityNotice(`${changed.email}: ${previous.get(changed.id)} → ${changed.activity}`);
         }
         previousActivity.current = new Map(users.filter(person => person.activity).map(person => [person.id, person.activity as string]));
         setMonitored(users);
@@ -234,11 +241,21 @@ function App() {
     } catch (cause) { setMonitorError(cause instanceof Error ? cause.message : "Unable to load monitoring data."); }
   }, [user]);
   useEffect(() => {
-    if (!user) { setMonitored([]); setAdmins([]); setPrediction(null); setActivityNotice(""); previousActivity.current = null; return; }
+    if (!user) { setMonitored([]); setAdmins([]); setAlerts([]); setPrediction(null); setActivityNotice(""); previousActivity.current = null; return; }
     void loadMonitoring();
     const timer = window.setInterval(() => { void loadMonitoring(); }, 3000);
     return () => window.clearInterval(timer);
   }, [user, loadMonitoring]);
+
+  async function dismissAlert(id: string) {
+    setAlerts(current => current.filter(alert => alert.id !== id));
+    try {
+      await api(`/monitoring/alerts/${encodeURIComponent(id)}/dismiss`, "POST", {});
+    } catch (cause) {
+      setMonitorError(cause instanceof Error ? cause.message : "Could not dismiss the alert.");
+      void loadMonitoring();
+    }
+  }
 
   async function login(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -590,13 +607,17 @@ function App() {
             {user.role === "admin" ? <section className="mb-6 rounded-2xl border border-[#e3e8e4] bg-white p-6">
               <h2 className="font-bold">Live user activity</h2>
               <p className="mt-2 text-sm text-[#748078]">Users must grant you access before they appear here. Updates refresh every 3 seconds.</p>
+              {alerts.length > 0 && <ul role="alert" aria-label="Sudden activity changes" className="mt-3 space-y-2">{alerts.map(alert => <li key={alert.id} className="flex flex-wrap items-center gap-3 rounded-xl border border-red-300 bg-red-50 p-3 text-sm text-red-900">
+                <p className="min-w-0 flex-1"><strong>{alert.email}</strong> changed suddenly from {alert.fromActivity} to {alert.toActivity} at {new Date(alert.createdAt).toLocaleString()}. Please check on them.</p>
+                <button type="button" className="rounded-lg border border-red-300 bg-white px-3 py-1.5 font-semibold" onClick={() => void dismissAlert(alert.id)}>Dismiss</button>
+              </li>)}</ul>}
               {activityNotice && <p role="status" className="mt-3 rounded-xl bg-[#e6f2e7] p-3 text-sm">Activity changed: {activityNotice}</p>}
               {monitorError && <p role="alert" className="mt-3 text-red-800">{monitorError}</p>}
               {monitored.length === 0 && <p className="mt-4 text-sm text-[#748078]">No users are sharing activity with you yet.</p>}
               <ul className="mt-4 space-y-3">{monitored.map(person => <li key={person.id} className="rounded-xl bg-[#f2f5f2] p-4">
                 <p className="font-semibold">{person.email}</p>
                 <p className="mt-1">{person.activity || "No activity received"}{person.confidence != null && ` (${(person.confidence * 100).toFixed(1)}% confidence)`}</p>
-                <p className="mt-1 text-sm text-[#748078]">{person.receivedAt ? `Last received: ${new Date(person.receivedAt).toLocaleString()}${Date.now() - Date.parse(person.receivedAt) > 30000 ? " ? not recently updated" : ""}` : "Waiting for data"}</p>
+                <p className="mt-1 text-sm text-[#748078]">{person.receivedAt ? `Last received: ${new Date(person.receivedAt).toLocaleString()}${Date.now() - Date.parse(person.receivedAt) > 30000 ? " — not recently updated" : ""}` : "Waiting for data"}</p>
               </li>)}</ul>
               <p className="mt-4 text-xs text-[#748078]">Activity classifications do not detect falls. Check the last received time to judge whether a reading is current.</p>
             </section> : <>

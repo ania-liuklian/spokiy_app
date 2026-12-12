@@ -19,6 +19,9 @@ CREATE TABLE IF NOT EXISTS live_predictions(user_id TEXT PRIMARY KEY REFERENCES 
 CREATE TABLE IF NOT EXISTS activity_periods(id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),activity TEXT NOT NULL,started_at TEXT NOT NULL,ended_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS activity_periods_user ON activity_periods(user_id,ended_at);
 CREATE INDEX IF NOT EXISTS activity_periods_time ON activity_periods(ended_at);
+CREATE TABLE IF NOT EXISTS activity_alerts(id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),from_activity TEXT NOT NULL,to_activity TEXT NOT NULL,created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS activity_alerts_user ON activity_alerts(user_id,created_at);
+CREATE TABLE IF NOT EXISTS alert_dismissals(alert_id TEXT NOT NULL REFERENCES activity_alerts(id) ON DELETE CASCADE,admin_id TEXT NOT NULL REFERENCES users(id),PRIMARY KEY(alert_id,admin_id));
 """
 
 
