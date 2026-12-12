@@ -53,6 +53,30 @@ export async function pairDevice(
 // The firmware sends each prediction as a CRLF-terminated line, split across
 // notifications of at most 18 bytes, so payloads are accumulated until a "\n"
 // arrives before parsing. See firmware/BLE_SETUP.md.
+
+// Windows answers a GATT operation issued too soon after the connection with
+// "Connection already in progress" / "Operation already in progress". It is a
+// race, not a refusal: the WinRT session is still settling while Chrome already
+// hands the request over. Retrying a few times removes the failure.
+const TRANSIENT = /already in progress|gatt operation in progress|device is busy/i;
+
+const describe = (error: unknown) =>
+  error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+
+async function retrying<T>(run: () => Promise<T>, attempts = 4, stepMs = 350): Promise<T> {
+  let last: unknown;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      return await run();
+    } catch (error) {
+      last = error;
+      if (!TRANSIENT.test(describe(error))) throw error;
+      await new Promise((done) => setTimeout(done, stepMs * (i + 1)));
+    }
+  }
+  throw last;
+}
+
 export async function subscribePredictions(
   device: BluetoothDevice,
   serviceUuid: string,
@@ -68,13 +92,17 @@ export async function subscribePredictions(
   // Secured firmware makes the characteristic readable, but only over an encrypted
   // link, so reading it first makes the system pair. Older firmware is open and
   // has nothing to read. Do this before adding the listener: a read fires it too.
-  if (characteristic.properties?.read) {
+  //
+  // A failed read is not fatal on its own: on Windows the operating system does
+  // the pairing and Chrome may refuse the read while still delivering
+  // notifications. The error is kept and reported only if subscribing fails too.
+  let readError = "";
+  if (characteristic.properties?.read && characteristic.readValue) {
+    const read = characteristic.readValue.bind(characteristic);
     try {
-      await characteristic.readValue?.();
-    } catch {
-      throw new Error(
-        "Could not open a secure connection. Accept the pairing request and connect again. If none appears, remove “Spokiy” from the system Bluetooth settings, pair it there, and retry.",
-      );
+      await retrying(read);
+    } catch (cause) {
+      readError = describe(cause);
     }
   }
   const decoder = new TextDecoder();
@@ -94,10 +122,18 @@ export async function subscribePredictions(
   };
   characteristic.addEventListener("characteristicvaluechanged", listener);
   try {
-    await characteristic.startNotifications();
+    await retrying(() => characteristic.startNotifications());
   } catch (error) {
     characteristic.removeEventListener("characteristicvaluechanged", listener);
-    throw error;
+    const both = [readError, describe(error)].filter(Boolean).join(" / ");
+    // The board serves this data only over an encrypted link. "Not paired" means
+    // a missing system bond, which the user has to create in system settings.
+    throw new Error(
+      /not paired|not authorized|insufficient (authentication|encryption)|security/i.test(both)
+        ? "Could not open a secure connection. Accept the pairing request and connect again. If none appears, remove “Spokiy” from the system Bluetooth settings, pair it there, and retry. "
+          + `(${both})`
+        : `Could not subscribe to the board (${both}).`,
+    );
   }
   let stopped = false;
   return () => {

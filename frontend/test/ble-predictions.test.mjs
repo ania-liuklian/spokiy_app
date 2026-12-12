@@ -31,11 +31,11 @@ test("subscribes to the configured characteristic and decodes notification bytes
   assert.equal(starts, 1); assert.equal(stops, 1);
 });
 
-function fakeDevice(properties, calls, readValue = async () => {}) {
+function fakeDevice(properties, calls, readValue = async () => {}, notify = async () => {}) {
   const characteristic = new EventTarget();
   characteristic.properties = properties;
   characteristic.readValue = async () => { calls.push("read"); return readValue(); };
-  characteristic.startNotifications = async () => { calls.push("notify"); };
+  characteristic.startNotifications = async () => { calls.push("notify"); return notify(); };
   return { gatt: { connected: true, getPrimaryService: async () => ({ getCharacteristic: async () => characteristic }) } };
 }
 
@@ -45,11 +45,34 @@ test("pairs with secured firmware before subscribing", async () => {
   assert.deepEqual(calls, ["read", "notify"]);
 });
 
-test("does not subscribe when pairing fails", async () => {
+test("a failed read alone does not abort a working subscription", async () => {
   const calls = [];
   const device = fakeDevice({ read: true }, calls, async () => { throw new Error("not authorized"); });
-  await assert.rejects(subscribePredictions(device, "svc", "char", () => {}), /secure connection/);
-  assert.deepEqual(calls, ["read"]);
+  await subscribePredictions(device, "svc", "char", () => {});
+  assert.deepEqual(calls, ["read", "notify"]);
+});
+
+test("reports a pairing problem when both read and subscribe fail", async () => {
+  const calls = [];
+  const device = fakeDevice(
+    { read: true }, calls,
+    async () => { throw new Error("not authorized"); },
+    async () => { throw new Error("GATT Error: Not paired."); },
+  );
+  await assert.rejects(subscribePredictions(device, "svc", "char", () => {}), /secure connection.*not authorized.*Not paired/);
+  assert.deepEqual(calls, ["read", "notify"]);
+});
+
+test("retries the Windows 'already in progress' race", async () => {
+  const calls = [];
+  let reads = 0, notifies = 0;
+  const device = fakeDevice(
+    { read: true }, calls,
+    async () => { if (++reads < 2) throw new Error("Connection already in progress"); },
+    async () => { if (++notifies < 3) throw new Error("GATT operation already in progress."); },
+  );
+  await subscribePredictions(device, "svc", "char", () => {});
+  assert.deepEqual(calls, ["read", "read", "notify", "notify", "notify"]);
 });
 
 test("still works with firmware that has no security", async () => {
